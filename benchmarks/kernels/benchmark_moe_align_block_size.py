@@ -8,6 +8,7 @@ import torch
 import vllm._custom_ops as ops
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     moe_align_block_size,
+    try_align_humming_routes,
 )
 from vllm.triton_utils import triton
 from vllm.utils.torch_utils import set_random_seed
@@ -147,9 +148,42 @@ def benchmark_batched(
     return 1000 * ms, 1000 * max_ms, 1000 * min_ms
 
 
+def benchmark_humming_routes():
+    """Compare two independent alignments with the indexed Humming fast path."""
+    set_random_seed(0)
+    num_experts = 384
+    print("routes pool path median_us")
+    for routes, pool in itertools.product(
+        (48, 64, 65, 72, 128, 186, 192, 193), (8, 384)
+    ):
+        topk = 6 if routes % 6 == 0 else 1
+        ids = get_topk_ids(routes // topk, pool, topk)
+        torch.accelerator.synchronize()
+
+        def separate(ids=ids):
+            return tuple(
+                moe_align_block_size(
+                    ids, block, num_experts, ignore_invalid_experts=True
+                )
+                for block in (8, 16)
+            )
+
+        def paired(ids=ids):
+            return try_align_humming_routes(ids, num_experts, 8, 16)
+
+        for name, fn in (("separate", separate), ("paired", paired)):
+            if fn() is None:
+                print(routes, pool, "fallback", "-")
+                continue
+            ms = triton.testing.do_bench_cudagraph(fn, return_mode="median")
+            print(routes, pool, name, f"{ms * 1000:.3f}")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--batched", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--batched", action="store_true")
+    mode.add_argument("--humming-routes", action="store_true")
     parser.add_argument(
         "--num_experts",
         type=int,
@@ -164,6 +198,10 @@ if __name__ == "__main__":
         help="Top-k value for correctness check.",
     )
     args = parser.parse_args()
+
+    if args.humming_routes:
+        benchmark_humming_routes()
+        raise SystemExit(0)
 
     selected_benchmark = benchmark_batched if args.batched else benchmark
     selected_benchmark.run(print_data=True, show_plots=True)

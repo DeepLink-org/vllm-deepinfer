@@ -28,6 +28,7 @@ from vllm.model_executor.layers.fused_moe.fused_globalize_align_block_size impor
 )
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     moe_align_block_size,
+    try_align_humming_routes,
 )
 from vllm.model_executor.layers.fused_moe.moe_fused_mul_sum import moe_fused_mul_sum
 from vllm.model_executor.layers.fused_moe.moe_permute_unpermute import (
@@ -819,6 +820,12 @@ class HummingIndexedExperts(HummingExpertsBase):
             )
             moe_block_size = 64
 
+        w2_block_size = 64
+        for lower, upper, config in self.w2_tuning_config:
+            if lower < valid_shape_m <= upper:
+                w2_block_size = config["block_shape"][0]
+                break
+
         use_scatter = False
         if expert_map is not None:
             num_sms = num_compute_units(topk_ids.get_device())
@@ -836,7 +843,22 @@ class HummingIndexedExperts(HummingExpertsBase):
             if expert_tokens_meta is not None
             else None
         )
+        pair = None
         if (
+            w2_block_size != moe_block_size
+            and expert_map is None
+            and rank_expert_offset is None
+            and psum is None
+            and not self.moe_config.moe_parallel_config.use_ep
+        ):
+            pair = try_align_humming_routes(
+                topk_ids, self.global_num_experts, moe_block_size, w2_block_size
+            )
+
+        if pair is not None:
+            sorted_ids, expert_ids, num_tokens_padded = pair[0]
+            scatter_idx = None
+        elif (
             current_platform.is_cuda()
             and rank_expert_offset is not None
             and psum is not None
@@ -878,19 +900,18 @@ class HummingIndexedExperts(HummingExpertsBase):
         moe_kwargs1.update(moe_common_kwargs)
         moe_kwargs2.update(moe_common_kwargs)
 
-        w2_block_size = 64
-        for lower, upper, config in self.w2_tuning_config:
-            if lower < valid_shape_m <= upper:
-                w2_block_size = config["block_shape"][0]
-                break
         if w2_block_size != moe_block_size:
-            sorted_ids2, expert_ids2, num_tokens_padded2 = moe_align_block_size(
-                topk_ids=topk_ids,
-                block_size=w2_block_size,
-                num_experts=self.global_num_experts,
-                expert_map=expert_map,
-                ignore_invalid_experts=True,
-            )
+            if pair is None:
+                second = moe_align_block_size(
+                    topk_ids=topk_ids,
+                    block_size=w2_block_size,
+                    num_experts=self.global_num_experts,
+                    expert_map=expert_map,
+                    ignore_invalid_experts=True,
+                )
+            else:
+                second = pair[1]
+            sorted_ids2, expert_ids2, num_tokens_padded2 = second
             moe_kwargs2.update(
                 sorted_ids=sorted_ids2,
                 expert_ids=expert_ids2,
