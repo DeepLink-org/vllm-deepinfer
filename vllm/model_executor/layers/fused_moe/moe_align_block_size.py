@@ -6,7 +6,8 @@ from typing import Literal, overload
 import torch
 
 from vllm import _custom_ops as ops
-from vllm.triton_utils import triton
+from vllm.platforms import current_platform
+from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import round_up
 
 
@@ -167,6 +168,149 @@ def moe_align_block_size(
     if scatter_idx is not None:
         return sorted_ids, expert_ids, num_tokens_post_pad, scatter_idx
     return sorted_ids, expert_ids, num_tokens_post_pad
+
+
+@triton.jit
+def _write_route_layout(
+    sorted_ids,
+    expert_ids,
+    num_padded,
+    num_routes,
+    counts,
+    experts,
+    slots,
+    ranks,
+    valid,
+    ROUTE_TILE: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    blocks = tl.cdiv(counts, BLOCK_SIZE)
+    starts = tl.cumsum(blocks, 0) - blocks
+    first_block = tl.gather(starts, experts, 0)
+    rows = tl.arange(0, ROUTE_TILE * BLOCK_SIZE)
+    block_ids = tl.arange(0, ROUTE_TILE)
+    tl.store(sorted_ids + rows, num_routes, rows < num_routes * BLOCK_SIZE)
+    tl.store(expert_ids + block_ids, -1, block_ids < num_routes)
+    tl.store(num_padded, tl.sum(blocks, 0) * BLOCK_SIZE)
+    # A different warp may have initialized the padding at this position.
+    tl.debug_barrier()
+    tl.store(sorted_ids + first_block * BLOCK_SIZE + ranks, slots, valid)
+    tl.store(
+        expert_ids + first_block + ranks // BLOCK_SIZE,
+        experts,
+        valid & (ranks % BLOCK_SIZE == 0),
+    )
+
+
+@triton.jit(do_not_specialize=["num_routes"])
+def _align_route_pair_kernel(
+    topk_ids,
+    sorted_a,
+    experts_a,
+    padded_a,
+    sorted_b,
+    experts_b,
+    padded_b,
+    num_routes,
+    NUM_EXPERTS: tl.constexpr,
+    ROUTE_TILE: tl.constexpr,
+    EXPERT_TILE: tl.constexpr,
+    BLOCK_A: tl.constexpr,
+    BLOCK_B: tl.constexpr,
+):
+    offsets = tl.arange(0, ROUTE_TILE)
+    ids = tl.load(topk_ids + offsets, offsets < num_routes, other=-1)
+    # Reserve a bin after the last expert for invalid routes and tile padding.
+    ids = tl.where((ids >= 0) & (ids < NUM_EXPERTS), ids, NUM_EXPERTS)
+    counts = tl.histogram(ids, EXPERT_TILE)
+    counts = tl.where(tl.arange(0, EXPERT_TILE) < NUM_EXPERTS, counts, 0)
+
+    # Each key retains the original flattened top-k slot as its tie-breaker.
+    keys = tl.sort(ids * ROUTE_TILE + offsets)
+    experts = keys // ROUTE_TILE
+    slots = keys % ROUTE_TILE
+    valid = experts < NUM_EXPERTS
+    ranks = offsets - tl.gather(tl.cumsum(counts, 0) - counts, experts, 0)
+    _write_route_layout(
+        sorted_a,
+        experts_a,
+        padded_a,
+        num_routes,
+        counts,
+        experts,
+        slots,
+        ranks,
+        valid,
+        ROUTE_TILE,
+        BLOCK_A,
+    )
+    _write_route_layout(
+        sorted_b,
+        experts_b,
+        padded_b,
+        num_routes,
+        counts,
+        experts,
+        slots,
+        ranks,
+        valid,
+        ROUTE_TILE,
+        BLOCK_B,
+    )
+
+
+def try_align_humming_routes(
+    topk_ids: torch.Tensor, num_experts: int, block_a: int, block_b: int
+) -> (
+    tuple[
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    ]
+    | None
+):
+    """Share one route ordering across two indexed Humming projections.
+
+    Inputs must already use global expert IDs without an expert map.
+    Return two layouts with invalid routes excluded, or None for the
+    caller to use the standard alignment path.
+    """
+    num_routes = topk_ids.numel()
+    if not (
+        block_a != block_b
+        and 0 < num_routes <= 192
+        and num_routes < num_experts <= 512
+        and block_a in (8, 16, 32)
+        and block_b in (8, 16, 32)
+        and topk_ids.dtype == torch.int32
+        and topk_ids.is_contiguous()
+        and topk_ids.is_cuda
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability(90, topk_ids.get_device())
+    ):
+        return None
+
+    # With fewer routes than experts each route needs at most one block.
+    def allocate(block_size: int):
+        return (
+            topk_ids.new_empty((num_routes * block_size,)),
+            topk_ids.new_empty((num_routes,)),
+            topk_ids.new_empty((1,)),
+        )
+
+    first, second = allocate(block_a), allocate(block_b)
+    _align_route_pair_kernel[(1,)](
+        topk_ids,
+        *first,
+        *second,
+        num_routes,
+        num_experts,
+        triton.next_power_of_2(num_routes),
+        triton.next_power_of_2(num_experts + 1),
+        block_a,
+        block_b,
+        num_warps=4,
+    )
+    return first, second
 
 
 def batched_moe_align_block_size(

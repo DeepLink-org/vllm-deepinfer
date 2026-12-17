@@ -11,7 +11,9 @@ import torch
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     batched_moe_align_block_size,
     moe_align_block_size,
+    try_align_humming_routes,
 )
+from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.torch_utils import set_random_seed
 
@@ -217,6 +219,72 @@ def torch_moe_align_block_size(
     )
 
     return sorted_token_ids, expert_ids, num_tokens_post_pad
+
+
+@pytest.mark.parametrize(
+    "routes,num_experts,blocks",
+    [
+        (1, 384, (8, 16)),
+        (48, 384, (8, 16)),
+        (64, 128, (16, 8)),
+        (65, 128, (8, 16)),
+        (72, 384, (16, 8)),
+        (128, 256, (8, 32)),
+        (192, 512, (32, 16)),
+    ],
+)
+def test_humming_route_pair_replay(routes, num_experts, blocks):
+    """Graph replay must refresh both layouts, including all padding."""
+    topk = 6 if routes % 6 == 0 else 1
+    ids = torch.arange(routes, dtype=torch.int32, device="cuda").view(-1, topk)
+    warmup = try_align_humming_routes(ids, num_experts, *blocks)
+    if not (
+        current_platform.is_cuda()
+        and current_platform.is_device_capability(90, ids.get_device())
+    ):
+        assert warmup is None
+        return
+    assert warmup is not None
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        layouts = try_align_humming_routes(ids, num_experts, *blocks)
+    assert layouts is not None
+
+    mixed = ids % 5
+    mixed.flatten()[::7] = -1
+    mixed.flatten()[1::7] = num_experts
+    for new_ids in (
+        ids.clone(),
+        mixed,
+        torch.full_like(ids, num_experts - 1),
+        torch.full_like(ids, -1),
+    ):
+        ids.copy_(new_ids)
+        graph.replay()
+        for (rows, experts, length), block in zip(layouts, blocks):
+            ref_rows, ref_experts, ref_length = moe_align_block_size(
+                ids, block, num_experts, ignore_invalid_experts=True
+            )
+            torch.testing.assert_close(length, ref_length)
+            torch.testing.assert_close(experts, ref_experts)
+            torch.testing.assert_close(rows == routes, ref_rows == routes)
+            _verify_expert_level_sorting(
+                rows, ref_rows, experts, block, length.item(), routes
+            )
+
+
+def test_humming_route_pair_fallback():
+    ids = torch.zeros((193, 1), dtype=torch.int32, device="cuda")
+    for n in (0, 193):
+        assert try_align_humming_routes(ids[:n], 384, 8, 16) is None
+    ids = ids[:128]
+    assert try_align_humming_routes(ids, 128, 8, 16) is None
+    assert try_align_humming_routes(ids, 513, 8, 16) is None
+    assert try_align_humming_routes(ids, 384, 8, 8) is None
+    assert try_align_humming_routes(ids, 384, 8, 64) is None
+    assert try_align_humming_routes(ids.long(), 384, 8, 16) is None
+    assert try_align_humming_routes(ids[::2].expand(-1, 2), 384, 8, 16) is None
 
 
 def test_moe_align_block_size_rejects_noncontiguous_topk_ids():
