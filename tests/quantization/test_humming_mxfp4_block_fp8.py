@@ -29,6 +29,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp8Dynamic,
     kNvfp4Dynamic,
 )
+from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_humming
 
 # make_humming_moe_quant_config stores per-sublayer humming LayerConfigs but the
@@ -204,6 +205,58 @@ def test_humming_nvfp4_linear_declares_executed_activation(
 
     executed = HummingNvFp4LinearKernel.executed_activation_key(kNvfp4Dynamic)
     assert executed == (kNvfp4Dynamic if honors else None)
+
+
+@pytest.mark.skipif(
+    not has_humming() or not current_platform.is_device_capability_family(90),
+    reason="needs humming on Hopper",
+)
+@pytest.mark.parametrize(
+    "activation_key,gemm_type,expected_n",
+    [
+        (kMxfp8Dynamic, "indexed", 640),
+        (kMxfp8Dynamic, "grouped", 768),
+        (None, "indexed", 768),
+    ],
+)
+def test_humming_mxfp4_w13_packing(
+    monkeypatch, default_vllm_config, activation_key, gemm_type, expected_n
+):
+    """Compact only indexed W13 with block FP8 and preserve W2 and logical widths."""
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm.model_executor.layers.fused_moe.oracle import mxfp4
+
+    monkeypatch.delenv("VLLM_HUMMING_INPUT_QUANT_CONFIG", raising=False)
+    monkeypatch.setenv("VLLM_HUMMING_MOE_GEMM_TYPE", gemm_type)
+    num_experts, hidden, inter = 4, 384, 320
+    layer = torch.nn.Module()
+    layer.layer_name = "experts"
+    layer.params_dtype = torch.bfloat16
+    layer.moe_config = make_dummy_moe_config(
+        num_experts=num_experts, hidden_dim=hidden, intermediate_size=inter
+    )
+
+    def packed(n, k, group):
+        return torch.full(
+            (num_experts, n, k // group), 127, dtype=torch.uint8, device="cuda"
+        )
+
+    mxfp4.convert_weight_to_mxfp4_moe_kernel_format(
+        mxfp4.Mxfp4MoeBackend.HUMMING,
+        layer,
+        packed(2 * inter, hidden, 2),
+        packed(hidden, inter, 2),
+        packed(2 * inter, hidden, 32),
+        packed(hidden, inter, 32),
+        activation_key=activation_key,
+    )
+    w13, w2 = layer.humming_configs["w13"], layer.humming_configs["w2"]
+    assert w13.shape_n == expected_n
+    assert w13.shape_n - w13.pad_shape_n == 2 * inter
+    assert layer.w13_weight.nbytes == num_experts * expected_n * hidden // 2
+    assert layer.w13_weight_scale.nbytes == num_experts * expected_n * hidden // 32
+    assert (w2.shape_n, w2.pad_shape_n) == (512, 128)
+    assert (w2.shape_k, w2.pad_shape_k) == (384, 64)
 
 
 def _mxfp6_weight_schema():
